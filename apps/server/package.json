@@ -11,6 +11,8 @@
     "test": "vitest run --passWithNoTests"
   },
   "dependencies": {
+    "@tileworks/game-engine": "workspace:^",
+    "@tileworks/protocol": "workspace:^",
     "ws": "^8.18.0"
   },
   "devDependencies": {

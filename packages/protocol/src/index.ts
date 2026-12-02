@@ -1,2 +1,11 @@
-// Public package API will be introduced in its assigned milestone.
-export {};
+export {
+  PROTOCOL_VERSION,
+  TILE_COLORS,
+  clientMessageSchema,
+  publicGameStateSchema,
+  publicRoomSnapshotSchema,
+  serverMessageSchema,
+  type ClientMessage,
+  type PublicRoomSnapshot,
+  type ServerMessage,
+} from './schemas.js';

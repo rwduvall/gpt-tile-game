@@ -8,7 +8,7 @@
     "dev:web": "pnpm --filter @tileworks/web dev",
     "dev:server": "pnpm --filter @tileworks/server dev",
     "build": "pnpm -r build",
-    "typecheck": "pnpm -r typecheck",
+    "typecheck": "pnpm --filter @tileworks/game-engine build && pnpm --filter @tileworks/protocol build && pnpm -r typecheck",
     "lint": "eslint .",
     "format": "prettier --write .",
     "format:check": "prettier --check \"apps/**/*.{ts,tsx,json,css}\" \"packages/**/*.{ts,json}\" \"*.{js,mjs,json}\" pnpm-workspace.yaml",

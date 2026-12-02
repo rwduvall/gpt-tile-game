@@ -3,6 +3,8 @@
   "compilerOptions": {
     "module": "NodeNext",
     "moduleResolution": "NodeNext",
+    "declaration": true,
+    "noEmit": false,
     "rootDir": "src",
     "outDir": "dist"
   },
