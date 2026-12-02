@@ -1,6 +1,6 @@
 # Tileworks
 
-Tileworks is a local-first, two-human-player tile drafting game. This repository is at Milestone 1: the monorepo scaffold, development configuration, and minimal web/server launch proofs. Game rules, multiplayer rooms, and playable UI are planned for later milestones.
+Tileworks is a local-first, two-human-player tile drafting game. The scaffold and Milestone 2 pure engine setup are in place. Drafting rules, multiplayer rooms, and the playable UI are planned for later milestones.
 
 ## Requirements
 
@@ -27,13 +27,13 @@ pnpm format:check
 pnpm test
 ```
 
-The test commands are configured for Vitest packages; game and server tests are introduced in their implementation milestones.
+Vitest currently covers deterministic engine setup and invariants. Drafting, server, and browser test suites will be added in their implementation milestones.
 
 ## Project structure
 
 - `apps/web` — Next.js App Router client
 - `apps/server` — separate Node.js HTTP and WebSocket process
-- `packages/game-engine` — framework-independent game logic (later milestone)
+- `packages/game-engine` — framework-independent game types, standard setup, and invariants
 - `packages/protocol` — network schemas and messages (later milestone)
 - `docs` — approved product contract and engineering decisions
 
