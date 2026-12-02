@@ -15,6 +15,12 @@ export {
   type LegalDraft,
 } from './drafting.js';
 export {
+  resolveRound,
+  type RoundEvent,
+  type RoundResolutionOptions,
+  type RoundResolutionResult,
+} from './round.js';
+export {
   fisherYatesShuffle,
   chooseIndex,
   type RandomSource,
@@ -38,6 +44,7 @@ export {
   TILE_COLORS,
   type FloorItem,
   type GamePhase,
+  type GameResult,
   type GameState,
   type Destination,
   type PatternRow,
@@ -46,6 +53,8 @@ export {
   type PlayerBoard,
   type PlayerCount,
   type PlayerSeat,
+  type RoundPlayerSummary,
+  type RoundSummary,
   type TileColor,
   type TileSource,
   type Wall,

@@ -79,10 +79,8 @@ export function assertGameStateInvariants(state: GameState): void {
   ) {
     throw new Error('The next starting seat must belong to a player.');
   }
-  if (state.startMarkerAvailableInCenter && state.nextStartingSeatId !== null) {
-    throw new Error(
-      'The start marker cannot be available in the center and owned by a player.',
-    );
+  if (!seatIds.includes(state.roundStartingSeatId)) {
+    throw new Error('The round starting seat must belong to a player.');
   }
   if (
     state.startMarkerOverflowSeatId !== null &&
@@ -174,6 +172,9 @@ export function assertGameStateInvariants(state: GameState): void {
     throw new Error(
       'The start marker cannot be on a floor and overflowed at once.',
     );
+  }
+  if (markerOwner && state.startMarkerAvailableInCenter) {
+    throw new Error('The available start marker cannot also be on a floor.');
   }
   if (markerOwner && markerOwner.seatId !== state.nextStartingSeatId) {
     throw new Error(

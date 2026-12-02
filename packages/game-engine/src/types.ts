@@ -39,14 +39,38 @@ export interface Player extends PlayerSeat {
   board: PlayerBoard;
 }
 
+export interface RoundPlayerSummary {
+  wallPoints: number;
+  floorPenalty: number;
+  endBonuses: number;
+  scoreAfterRound: number;
+}
+
+export interface RoundSummary {
+  previousRound: number;
+  nextStartingSeatId: string;
+  playerResults: Record<string, RoundPlayerSummary>;
+  gameEnd: boolean;
+}
+
+export interface GameResult {
+  kind: 'score' | 'resignation' | 'cancelled';
+  winners: string[];
+  scores?: Record<string, number>;
+  resignedSeatId?: string;
+}
+
 export interface GameState {
   roomId: string;
   phase: GamePhase;
   players: Player[];
   activeSeatId: string | null;
+  roundStartingSeatId: string;
   nextStartingSeatId: string | null;
   startMarkerAvailableInCenter: boolean;
   startMarkerOverflowSeatId: string | null;
+  lastRoundSummary: RoundSummary | null;
+  result: GameResult | null;
   factories: TileColor[][];
   center: TileColor[];
   bag: TileColor[];

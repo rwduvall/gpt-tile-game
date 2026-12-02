@@ -1,6 +1,6 @@
 # Rules matrix
 
-The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks setup and drafting behavior implemented through Milestone 3; later milestones add scoring, refill, and ending behavior.
+The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks setup, drafting, scoring, refill, and ending behavior implemented through Milestone 4; multiplayer and presentation behavior follows in later milestones.
 
 | Area          | Standard rule                                                                                       | Setup coverage                                                      |
 | ------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------- |
@@ -14,5 +14,10 @@ The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks 
 | Center draft  | Take every tile of one chosen color; first picker claims the start marker before colored tiles.     | Pure transition emits marker placement or full-floor overflow.      |
 | Destination   | Put picked tiles into one compatible pattern line or deliberately into the floor.                   | `getLegalDestinations` includes valid rows and always offers floor. |
 | Line overflow | Fill the selected line, then floor slots, then discard any excess.                                  | Transition events account for placement, floor, and discard counts. |
+| Wall tiling   | Complete pattern rows tile top-to-bottom into their fixed wall color; incomplete rows persist.      | `resolveRound` tests row order and remainder discard.               |
+| Wall scoring  | Score every tile immediately using horizontal/vertical adjacency.                                   | Isolated and adjacent scoring scenarios.                            |
+| Floor penalty | Apply indexed penalties after wall scoring; marker occupies and penalizes a physical slot.          | Floor is cleared and score is clamped at zero.                      |
+| Refill        | Refill each factory to four; shuffle discard into bag only when the bag runs out.                   | Injected shuffle/RNG; short supplies leave empty slots.             |
+| Game ending   | A completed wall row ends the game; award row, column, and color-set bonuses.                       | Score tie-break: score, then horizontal rows, then shared win.      |
 
-The engine is framework-independent and deterministic when given the same state and draft action. Rejected drafts preserve the original state; no undo, scoring, refill, or turn advancement is implemented in this milestone.
+The engine is framework-independent and deterministic when given the same state, draft action, and random source. Rejected transitions preserve the original state. Undo and turn advancement remain server responsibilities.

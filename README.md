@@ -1,6 +1,6 @@
 # Tileworks
 
-Tileworks is a local-first, two-human-player tile drafting game. The scaffold, standard setup, and Milestone 3 pure drafting engine are in place. Multiplayer rooms and the playable UI are planned for later milestones.
+Tileworks is a local-first, two-human-player tile drafting game. The scaffold and pure engine through Milestone 4 are in place. Multiplayer rooms and the playable UI are planned for later milestones.
 
 ## Requirements
 
