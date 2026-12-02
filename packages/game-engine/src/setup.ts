@@ -74,6 +74,7 @@ export function createGameState(
     activeSeatId: players[startingPlayerIndex].seatId,
     nextStartingSeatId: null,
     startMarkerAvailableInCenter: true,
+    startMarkerOverflowSeatId: null,
     factories: deal.factories,
     center: [],
     bag: deal.remainingTiles,

@@ -11,6 +11,11 @@ export type GamePhase =
   | 'cancelled';
 export type FloorItem = TileColor | 'startMarker';
 export type Wall = (TileColor | null)[][];
+export type PatternRow = 0 | 1 | 2 | 3 | 4;
+export type TileSource =
+  { kind: 'factory'; factoryIndex: number } | { kind: 'center' };
+export type Destination =
+  { kind: 'pattern'; row: PatternRow } | { kind: 'floor' };
 
 export interface PatternLine {
   color: TileColor | null;
@@ -41,6 +46,7 @@ export interface GameState {
   activeSeatId: string | null;
   nextStartingSeatId: string | null;
   startMarkerAvailableInCenter: boolean;
+  startMarkerOverflowSeatId: string | null;
   factories: TileColor[][];
   center: TileColor[];
   bag: TileColor[];

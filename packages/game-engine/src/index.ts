@@ -4,6 +4,17 @@ export {
   countTilesByColor,
 } from './invariants.js';
 export {
+  applyDraft,
+  getLegalDestinations,
+  getLegalDrafts,
+  type ApplyDraftResult,
+  type DraftAction,
+  type DraftError,
+  type DraftErrorCode,
+  type DraftEvent,
+  type LegalDraft,
+} from './drafting.js';
+export {
   fisherYatesShuffle,
   chooseIndex,
   type RandomSource,
@@ -28,12 +39,15 @@ export {
   type FloorItem,
   type GamePhase,
   type GameState,
+  type Destination,
+  type PatternRow,
   type PatternLine,
   type Player,
   type PlayerBoard,
   type PlayerCount,
   type PlayerSeat,
   type TileColor,
+  type TileSource,
   type Wall,
 } from './types.js';
 export { createEmptyWall, WALL_LAYOUT } from './wallLayout.js';

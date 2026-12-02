@@ -26,4 +26,4 @@ Source of truth: `PRODUCT_SPEC.md`; this summary records its approved product an
 
 ## Milestone discipline
 
-Implement sequential prompts from `PRODUCT_SPEC.md` one at a time. Milestone 1 covers scaffold/configuration and launch proofs. Milestone 2 covers framework-independent types and standard setup. Drafting, scoring, room, protocol, and playable UI features remain deferred to their assigned milestones.
+Implement sequential prompts from `PRODUCT_SPEC.md` one at a time. Milestone 1 covers scaffold/configuration and launch proofs. Milestone 2 covers framework-independent types and standard setup. Milestone 3 covers legal draft offers, destinations, and pure draft transitions. Scoring, room, protocol, and playable UI features remain deferred to their assigned milestones.

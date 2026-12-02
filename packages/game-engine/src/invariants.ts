@@ -85,6 +85,20 @@ export function assertGameStateInvariants(state: GameState): void {
     );
   }
   if (
+    state.startMarkerOverflowSeatId !== null &&
+    !seatIds.includes(state.startMarkerOverflowSeatId)
+  ) {
+    throw new Error('The overflow marker owner must belong to a player.');
+  }
+  if (
+    state.startMarkerAvailableInCenter &&
+    state.startMarkerOverflowSeatId !== null
+  ) {
+    throw new Error(
+      'The overflow marker cannot be assigned while available in the center.',
+    );
+  }
+  if (
     !state.startMarkerAvailableInCenter &&
     state.nextStartingSeatId === null
   ) {
@@ -156,9 +170,34 @@ export function assertGameStateInvariants(state: GameState): void {
   const markerOwner = state.players.find((player) =>
     player.board.floor.includes('startMarker'),
   );
+  if (markerOwner && state.startMarkerOverflowSeatId !== null) {
+    throw new Error(
+      'The start marker cannot be on a floor and overflowed at once.',
+    );
+  }
   if (markerOwner && markerOwner.seatId !== state.nextStartingSeatId) {
     throw new Error(
       'The floor marker must belong to the assigned next starting player.',
+    );
+  }
+  if (
+    state.startMarkerOverflowSeatId !== null &&
+    (state.startMarkerOverflowSeatId !== state.nextStartingSeatId ||
+      state.players.find(
+        (player) => player.seatId === state.startMarkerOverflowSeatId,
+      )?.board.floor.length !== 7)
+  ) {
+    throw new Error(
+      'An overflow marker must belong to the starter with a full floor.',
+    );
+  }
+  if (
+    !state.startMarkerAvailableInCenter &&
+    markerOwner === undefined &&
+    state.startMarkerOverflowSeatId === null
+  ) {
+    throw new Error(
+      'The claimed start marker must be tracked on a floor or as overflow.',
     );
   }
 
