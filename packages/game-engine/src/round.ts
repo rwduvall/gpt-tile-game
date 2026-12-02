@@ -193,7 +193,6 @@ export function resolveRound(
   const resultBySeat: Record<string, RoundPlayerSummary> = {};
 
   for (const player of players) {
-    let wallPoints = 0;
     for (let row = 0; row < player.board.patternLines.length; row += 1) {
       const line = player.board.patternLines[row];
       if (line.count !== line.capacity || line.color === null) continue;
@@ -211,7 +210,6 @@ export function resolveRound(
       player.board.wall[row][column] = line.color;
       const points = scoreWallPlacement(player.board.wall, row, column);
       player.board.score += points;
-      wallPoints += points;
       events.push({
         type: 'wallTilePlaced',
         seatId: player.seatId,
