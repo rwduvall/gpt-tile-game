@@ -155,6 +155,7 @@ const roundSummary = z.object({
   nextStartingSeatId: z.string().min(1),
   playerResults,
   gameEnd: z.boolean(),
+  autoAdvanceAtEpochMs: z.number().int().nullable().optional(),
 });
 const gameResult = z.object({
   kind: z.enum(['score', 'resignation', 'cancelled']),
@@ -199,6 +200,7 @@ export const publicRoomSnapshotSchema = z.object({
     )
     .max(2),
   game: publicGameStateSchema.nullable(),
+  cancelled: z.boolean(),
   version,
 });
 export type PublicRoomSnapshot = z.infer<typeof publicRoomSnapshotSchema>;
@@ -211,11 +213,23 @@ const errorCode = z.enum([
   'ROOM_FULL',
   'NAME_INVALID',
   'NOT_AUTHORIZED',
+  'NOT_ACTIVE_PLAYER',
   'ROOM_NOT_READY',
   'STALE_VERSION',
   'GAME_NOT_STARTED',
   'WRONG_PHASE',
   'INVALID_MOVE',
+  'INVALID_SOURCE',
+  'EMPTY_SOURCE',
+  'COLOR_NOT_FOUND',
+  'INVALID_DESTINATION',
+  'PATTERN_LINE_FULL',
+  'PATTERN_LINE_COLOR_MISMATCH',
+  'COLOR_ALREADY_ON_WALL',
+  'UNDO_NOT_ALLOWED',
+  'ACTION_MISMATCH',
+  'NOT_STARTER',
+  'GAME_ALREADY_FINISHED',
   'NOT_IMPLEMENTED',
   'RATE_LIMITED',
   'RECOVERY_FAILED',

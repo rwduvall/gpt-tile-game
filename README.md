@@ -1,6 +1,6 @@
 # Tileworks
 
-Tileworks is a local-first, two-human-player tile drafting game. The pure engine through Milestone 4, versioned two-seat WebSocket rooms, and manual seat recovery through Milestone 6 are in place. The browser UI and authoritative turn controls are planned for later milestones.
+Tileworks is a local-first, two-human-player tile drafting game. The pure rules engine, versioned two-seat WebSocket rooms, manual seat recovery, and authoritative turn lifecycle through Milestone 7 are in place. The browser UI is planned for later milestones.
 
 ## Requirements
 

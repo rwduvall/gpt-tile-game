@@ -11,6 +11,8 @@ export interface TileworksServerOptions {
   host?: string;
   cleanupIntervalMs?: number;
   heartbeatIntervalMs?: number;
+  undoWindowMs?: number;
+  continueDelayMs?: number;
   manager?: RoomManager;
   allowedOrigins?: string[];
   allowMissingOrigin?: boolean;
@@ -64,6 +66,8 @@ export function createTileworksServer(options: TileworksServerOptions = {}) {
   const detachRouter = attachWebSocketRouter(webSocketServer, manager, {
     cleanupIntervalMs: options.cleanupIntervalMs,
     heartbeatIntervalMs: options.heartbeatIntervalMs,
+    undoWindowMs: options.undoWindowMs,
+    continueDelayMs: options.continueDelayMs,
   });
 
   const listen = (): Promise<Server> =>

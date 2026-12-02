@@ -6,8 +6,13 @@ import {
   timingSafeEqual,
 } from 'node:crypto';
 import {
+  applyDraft,
   createGameState,
   fisherYatesShuffle,
+  resolveRound,
+  type DraftAction,
+  type DraftEvent,
+  type GameState,
   type RandomSource,
   type ShuffleFunction,
   type TileColor,
@@ -35,7 +40,23 @@ export type RoomErrorCode =
   | 'ROOM_NOT_READY'
   | 'STALE_VERSION'
   | 'RECOVERY_FAILED'
-  | 'RATE_LIMITED';
+  | 'RATE_LIMITED'
+  | 'GAME_NOT_STARTED'
+  | 'NOT_ACTIVE_PLAYER'
+  | 'WRONG_PHASE'
+  | 'INVALID_MOVE'
+  | 'INVALID_SOURCE'
+  | 'EMPTY_SOURCE'
+  | 'COLOR_NOT_FOUND'
+  | 'INVALID_DESTINATION'
+  | 'PATTERN_LINE_FULL'
+  | 'PATTERN_LINE_COLOR_MISMATCH'
+  | 'COLOR_ALREADY_ON_WALL'
+  | 'UNDO_NOT_ALLOWED'
+  | 'ACTION_MISMATCH'
+  | 'NOT_STARTER'
+  | 'GAME_ALREADY_FINISHED'
+  | 'ROOM_EXPIRED';
 
 export class RoomManagerError extends Error {
   constructor(
@@ -75,6 +96,33 @@ export interface SeatRecovery {
   displacedConnectionId: string | null;
   wasConnected: boolean;
 }
+
+export interface PendingDraftTransition {
+  room: GameRoom;
+  actionId: string;
+  actorSeatId: string;
+  expiresAtEpochMs: number;
+  events: DraftEvent[];
+}
+
+export interface FinalizedDraftTransition {
+  room: GameRoom;
+  roundResolved: boolean;
+  gameFinished: boolean;
+}
+
+const DRAFT_ERROR_CODE: Record<string, RoomErrorCode> = {
+  wrong_phase: 'WRONG_PHASE',
+  not_active_player: 'NOT_ACTIVE_PLAYER',
+  invalid_source: 'INVALID_SOURCE',
+  empty_source: 'EMPTY_SOURCE',
+  color_not_found: 'COLOR_NOT_FOUND',
+  invalid_color: 'INVALID_MOVE',
+  invalid_destination: 'INVALID_DESTINATION',
+  pattern_line_full: 'PATTERN_LINE_FULL',
+  pattern_line_color_mismatch: 'PATTERN_LINE_COLOR_MISMATCH',
+  color_already_on_wall: 'COLOR_ALREADY_ON_WALL',
+};
 
 function cryptoRandom(): number {
   return randomInt(0, 0x1_0000_0000) / 0x1_0000_0000;
@@ -185,6 +233,8 @@ export class RoomManager {
       hostSeatId: seat.seatId,
       seats: [seat],
       state: null,
+      pendingMove: null,
+      cancelled: false,
       version: 0,
       createdAt: now,
       lastActivityAt: now,
@@ -206,6 +256,8 @@ export class RoomManager {
         'This connection already occupies a room seat.',
       );
     const room = this.requireRoom(roomId);
+    if (room.cancelled)
+      throw new RoomManagerError('ROOM_EXPIRED', 'This room was cancelled.');
     if (room.seats.length >= 2 || room.state !== null)
       throw new RoomManagerError('ROOM_FULL', 'This room has no open seat.');
     const cleanName = validDisplayName(displayName);
@@ -274,6 +326,8 @@ export class RoomManager {
   startGame(roomId: string, seatId: string, expectedVersion: number): GameRoom {
     const room = this.requireRoom(roomId);
     this.checkVersion(room, expectedVersion);
+    if (room.cancelled)
+      throw new RoomManagerError('ROOM_EXPIRED', 'This room was cancelled.');
     if (seatId !== room.hostSeatId)
       throw new RoomManagerError(
         'NOT_AUTHORIZED',
@@ -294,6 +348,309 @@ export class RoomManager {
     state.version = room.version + 1;
     room.state = state;
     room.version = state.version;
+    room.lastActivityAt = this.now();
+    return room;
+  }
+
+  submitDraft(
+    roomId: string,
+    actorSeatId: string,
+    expectedVersion: number,
+    action: Omit<DraftAction, 'actorSeatId'>,
+    undoWindowMs: number,
+  ): PendingDraftTransition {
+    const room = this.requireRoom(roomId);
+    this.checkVersion(room, expectedVersion);
+    const state = room.state;
+    if (!state)
+      throw new RoomManagerError(
+        'GAME_NOT_STARTED',
+        'The game has not started.',
+      );
+    if (state.phase !== 'drafting' || room.pendingMove)
+      throw new RoomManagerError(
+        'WRONG_PHASE',
+        'A draft cannot be submitted now.',
+        room.version,
+      );
+    const outcome = applyDraft(state, { ...action, actorSeatId });
+    if (!outcome.ok)
+      throw new RoomManagerError(
+        DRAFT_ERROR_CODE[outcome.error.code] ?? 'INVALID_MOVE',
+        outcome.error.message,
+        room.version,
+      );
+    const actionId = randomUUID();
+    const expiresAtEpochMs = this.now() + undoWindowMs;
+    const pendingState: GameState = { ...outcome.state, phase: 'pendingUndo' };
+    room.state = pendingState;
+    room.pendingMove = {
+      actionId,
+      actorSeatId,
+      beforeState: state,
+      expiresAtEpochMs,
+      phaseVersion: pendingState.version,
+    };
+    room.version = pendingState.version;
+    room.lastActivityAt = this.now();
+    return {
+      room,
+      actionId,
+      actorSeatId,
+      expiresAtEpochMs,
+      events: outcome.events,
+    };
+  }
+
+  undoDraft(
+    roomId: string,
+    actorSeatId: string,
+    actionId: string,
+    expectedVersion: number,
+  ): GameRoom {
+    const room = this.requireRoom(roomId);
+    this.checkVersion(room, expectedVersion);
+    const pending = room.pendingMove;
+    if (!pending || room.state?.phase !== 'pendingUndo')
+      throw new RoomManagerError(
+        'UNDO_NOT_ALLOWED',
+        'There is no draft available to undo.',
+        room.version,
+      );
+    if (pending.actorSeatId !== actorSeatId)
+      throw new RoomManagerError(
+        'NOT_AUTHORIZED',
+        'Only the player who drafted may undo.',
+      );
+    if (pending.actionId !== actionId)
+      throw new RoomManagerError(
+        'ACTION_MISMATCH',
+        'That draft is no longer pending.',
+      );
+    if (this.now() >= pending.expiresAtEpochMs)
+      throw new RoomManagerError(
+        'UNDO_NOT_ALLOWED',
+        'The undo window has expired.',
+        room.version,
+      );
+    if (pending.phaseVersion !== room.state.version)
+      throw new RoomManagerError(
+        'STALE_VERSION',
+        'The pending draft changed.',
+        room.version,
+      );
+    room.state = { ...pending.beforeState, version: room.version + 1 };
+    room.version = room.state.version;
+    room.pendingMove = null;
+    room.lastActivityAt = this.now();
+    return room;
+  }
+
+  finishTurn(
+    roomId: string,
+    actorSeatId: string,
+    expectedVersion: number,
+  ): FinalizedDraftTransition {
+    const room = this.requireRoom(roomId);
+    this.checkVersion(room, expectedVersion);
+    const pending = room.pendingMove;
+    if (!pending || pending.actorSeatId !== actorSeatId)
+      throw new RoomManagerError(
+        'NOT_AUTHORIZED',
+        'Only the drafting player can finish this turn.',
+        room.version,
+      );
+    const finalized = this.finalizePendingMove(
+      roomId,
+      pending.actionId,
+      expectedVersion,
+    );
+    if (!finalized)
+      throw new RoomManagerError(
+        'WRONG_PHASE',
+        'The pending draft has already resolved.',
+        room.version,
+      );
+    return finalized;
+  }
+
+  finalizePendingMove(
+    roomId: string,
+    actionId: string,
+    expectedVersion: number,
+  ): FinalizedDraftTransition | null {
+    const room = this.options.repository.get(roomId);
+    const state = room?.state;
+    const pending = room?.pendingMove;
+    if (
+      !room ||
+      !state ||
+      !pending ||
+      pending.actionId !== actionId ||
+      state.phase !== 'pendingUndo' ||
+      state.version !== expectedVersion ||
+      pending.phaseVersion !== expectedVersion
+    )
+      return null;
+
+    const actorIndex = state.players.findIndex(
+      (player) => player.seatId === pending.actorSeatId,
+    );
+    if (actorIndex < 0) return null;
+    const nextSeatId =
+      state.players[(actorIndex + 1) % state.players.length].seatId;
+    const draftFinalized: GameState = {
+      ...state,
+      phase: 'drafting',
+      activeSeatId: nextSeatId,
+    };
+    const roundResolved =
+      draftFinalized.factories.every((factory) => factory.length === 0) &&
+      draftFinalized.center.length === 0;
+    let finalState = draftFinalized;
+    if (roundResolved) {
+      const resolution = resolveRound(draftFinalized, {
+        random: this.random,
+        shuffle: this.shuffle,
+      });
+      if (!resolution.ok) return null;
+      finalState = resolution.state;
+    } else {
+      finalState = { ...draftFinalized, version: state.version + 1 };
+    }
+    room.state = finalState;
+    room.version = finalState.version;
+    room.pendingMove = null;
+    room.lastActivityAt = this.now();
+    return {
+      room,
+      roundResolved,
+      gameFinished: finalState.phase === 'finished',
+    };
+  }
+
+  continueRound(
+    roomId: string,
+    actorSeatId: string,
+    expectedVersion: number,
+  ): GameRoom {
+    const room = this.requireRoom(roomId);
+    this.checkVersion(room, expectedVersion);
+    if (!room.state)
+      throw new RoomManagerError(
+        'GAME_NOT_STARTED',
+        'The game has not started.',
+      );
+    if (room.state.phase !== 'roundSummary')
+      throw new RoomManagerError(
+        'WRONG_PHASE',
+        'The game is not waiting at a round summary.',
+        room.version,
+      );
+    if (room.state.nextStartingSeatId !== actorSeatId)
+      throw new RoomManagerError(
+        'NOT_STARTER',
+        'Only the next starting player can continue.',
+      );
+    return this.advanceRound(room);
+  }
+
+  continueDisconnectedRound(
+    roomId: string,
+    expectedVersion: number,
+    starterSeatId: string,
+  ): GameRoom | null {
+    const room = this.options.repository.get(roomId);
+    if (
+      !room ||
+      !room.state ||
+      room.state.phase !== 'roundSummary' ||
+      room.state.version !== expectedVersion ||
+      room.state.nextStartingSeatId !== starterSeatId ||
+      room.seats.find((seat) => seat.seatId === starterSeatId)?.connected !==
+        false
+    )
+      return null;
+    return this.advanceRound(room);
+  }
+
+  resign(
+    roomId: string,
+    actorSeatId: string,
+    expectedVersion: number,
+  ): GameRoom {
+    const room = this.requireRoom(roomId);
+    this.checkVersion(room, expectedVersion);
+    const state = room.state;
+    if (!state)
+      throw new RoomManagerError(
+        'GAME_NOT_STARTED',
+        'The game has not started.',
+      );
+    if (state.phase === 'finished' || state.phase === 'cancelled')
+      throw new RoomManagerError(
+        'GAME_ALREADY_FINISHED',
+        'The game is already over.',
+      );
+    if (!state.players.some((player) => player.seatId === actorSeatId))
+      throw new RoomManagerError(
+        'NOT_AUTHORIZED',
+        'This seat does not belong to the game.',
+      );
+    const scores = Object.fromEntries(
+      state.players.map((player) => [player.seatId, player.board.score]),
+    );
+    room.state = {
+      ...state,
+      phase: 'finished',
+      activeSeatId: null,
+      version: state.version + 1,
+      result: {
+        kind: 'resignation',
+        winners: state.players
+          .filter((player) => player.seatId !== actorSeatId)
+          .map((player) => player.seatId),
+        scores,
+        resignedSeatId: actorSeatId,
+      },
+    };
+    room.version = room.state.version;
+    room.pendingMove = null;
+    room.lastActivityAt = this.now();
+    return room;
+  }
+
+  cancelRoom(
+    roomId: string,
+    actorSeatId: string,
+    expectedVersion: number,
+  ): GameRoom {
+    const room = this.requireRoom(roomId);
+    this.checkVersion(room, expectedVersion);
+    if (room.hostSeatId !== actorSeatId)
+      throw new RoomManagerError(
+        'NOT_AUTHORIZED',
+        'Only the host can cancel this room.',
+      );
+    if (room.state?.phase === 'finished' || room.state?.phase === 'cancelled')
+      throw new RoomManagerError(
+        'GAME_ALREADY_FINISHED',
+        'The game is already over.',
+      );
+    room.cancelled = true;
+    if (room.state) {
+      room.state = {
+        ...room.state,
+        phase: 'cancelled',
+        activeSeatId: null,
+        version: room.state.version + 1,
+        result: { kind: 'cancelled', winners: [] },
+      };
+      room.version = room.state.version;
+    } else {
+      room.version += 1;
+    }
+    room.pendingMove = null;
     room.lastActivityAt = this.now();
     return room;
   }
@@ -396,9 +753,37 @@ export class RoomManager {
             result: game.result,
           }
         : null,
+      cancelled: room.cancelled,
       version: room.version,
     };
     return publicRoomSnapshotSchema.parse(snapshot);
+  }
+
+  isSeatConnected(roomId: string, seatId: string): boolean {
+    return (
+      this.options.repository
+        .get(roomId)
+        ?.seats.find((seat) => seat.seatId === seatId)?.connected === true
+    );
+  }
+
+  private advanceRound(room: GameRoom): GameRoom {
+    const state = room.state!;
+    const starterSeatId = state.nextStartingSeatId!;
+    room.state = {
+      ...state,
+      phase: 'drafting',
+      activeSeatId: starterSeatId,
+      roundStartingSeatId: starterSeatId,
+      nextStartingSeatId: null,
+      startMarkerAvailableInCenter: true,
+      startMarkerOverflowSeatId: null,
+      round: state.round + 1,
+      version: state.version + 1,
+    };
+    room.version = room.state.version;
+    room.lastActivityAt = this.now();
+    return room;
   }
 
   private requireRoom(roomId: string): GameRoom {

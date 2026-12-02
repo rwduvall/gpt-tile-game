@@ -1,6 +1,6 @@
 # Rules matrix
 
-The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks engine behavior through Milestone 4, room/protocol through Milestone 5, and recovery/transport safeguards through Milestone 6.
+The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks engine behavior through Milestone 4, room/protocol through Milestone 5, recovery/transport safeguards through Milestone 6, and authoritative turns through Milestone 7.
 
 | Area           | Standard rule                                                                                       | Setup coverage                                                           |
 | -------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
@@ -24,5 +24,9 @@ The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks 
 | Public state   | Players see boards/offers but not bag order or private recovery material.                           | Snapshot projects `bagRemaining`; omits bag, discard and connection IDs. |
 | Recovery       | High-entropy seat codes reclaim one seat and replace its active socket.                             | Hash-only storage, constant-time comparison, rate limits, and resync.    |
 | Transport      | Origins are checked; dead sockets are removed by heartbeat.                                         | Configurable origin allow-list; ping/pong heartbeat tests.               |
+| Draft lifecycle      | One authoritative draft is pending at a time; its actor may undo for 3 seconds or finish early. | Serialized commands; exact checkpoint restoration and stale timer checks. |
+| Round lifecycle      | Finalize before tiling; score and summarize, then wait for the next starter to continue.         | Round resolution integration and starter authorization checks.           |
+| Disconnected starter | Auto-advance after 10 seconds only when the next starter is disconnected.                         | Deadline carries phase version and starter identity; reconnect cancels it. |
+| Exit results         | Resignation and host cancellation are distinct from score victory.                                | Result kind is explicit in the snapshot and cancellation broadcast.      |
 
 The engine is framework-independent and deterministic when given the same state, draft action, and random source. Rejected transitions preserve the original state. Undo and turn advancement remain server responsibilities.

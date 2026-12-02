@@ -2,6 +2,8 @@ import { once } from 'node:events';
 import WebSocket from 'ws';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createTileworksServer } from '../index.js';
+import { InMemoryGameRepository } from '../repositories/InMemoryGameRepository.js';
+import { RoomManager } from '../roomManager.js';
 
 interface WireMessage {
   type: string;
@@ -523,5 +525,482 @@ describe('WebSocket room lifecycle', () => {
       game: { phase: 'drafting' },
     });
     expect(host.socket.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('restores a pending draft exactly on undo and prevents its timer from finalizing twice', async () => {
+    const manager = new RoomManager({
+      repository: new InMemoryGameRepository(),
+      random: () => 0,
+      shuffle: (items) => [...items],
+    });
+    const url = await startServer({ undoWindowMs: 500, manager });
+    const host = await connect(url);
+    const guest = await connect(url);
+    host.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 'u-create',
+      payload: { displayName: 'Host' },
+    });
+    const created = await host.next('room.created');
+    const roomId = created.roomId as string;
+    const hostSeatId = (created.payload as { seatId: string }).seatId;
+    guest.send({
+      v: 1,
+      type: 'room.join',
+      requestId: 'u-join',
+      roomId,
+      payload: { displayName: 'Guest' },
+    });
+    await guest.next('room.joined');
+    await host.next('presence.changed');
+    await host.next('game.snapshot');
+    host.send({
+      v: 1,
+      type: 'game.start',
+      requestId: 'u-start',
+      roomId,
+      expectedVersion: 1,
+      payload: {},
+    });
+    await host.next('request.accepted');
+    await host.next('game.snapshot');
+    const room = servers[0].manager.getRoom(roomId)!;
+    const original = JSON.parse(JSON.stringify(manager.snapshot(room).game));
+
+    host.send({
+      v: 1,
+      type: 'game.draft',
+      requestId: 'u-draft',
+      roomId,
+      expectedVersion: 2,
+      payload: {
+        source: { kind: 'factory', factoryIndex: 0 },
+        color: 'blue',
+        destination: { kind: 'pattern', row: 0 },
+      },
+    });
+    await host.next('request.accepted');
+    const pending = await host.next('game.pendingMove');
+    const actionId = (pending.payload as { actionId: string }).actionId;
+    const pendingVersion = pending.version as number;
+    const pendingSnapshot = await host.next('game.snapshot');
+    expect(
+      (pendingSnapshot.payload as { game: { phase: string } }).game.phase,
+    ).toBe('pendingUndo');
+    guest.send({
+      v: 1,
+      type: 'game.undo',
+      requestId: 'u-wrong-undo',
+      roomId,
+      expectedVersion: pendingVersion,
+      payload: { actionId },
+    });
+    expect((await guest.next('request.rejected')).payload).toMatchObject({
+      code: 'NOT_AUTHORIZED',
+    });
+    host.send({
+      v: 1,
+      type: 'game.undo',
+      requestId: 'u-undo',
+      roomId,
+      expectedVersion: pendingVersion,
+      payload: { actionId },
+    });
+    await host.next('request.accepted');
+    const restored = await host.next('game.snapshot');
+    const restoredGame = (restored.payload as { game: Record<string, unknown> })
+      .game;
+    const restoredWithoutVersion = { ...restoredGame };
+    const originalWithoutVersion = { ...original };
+    delete restoredWithoutVersion.version;
+    delete originalWithoutVersion.version;
+    expect(restoredWithoutVersion).toEqual(originalWithoutVersion);
+    await new Promise((resolve) => setTimeout(resolve, 550));
+    expect(room.state).toMatchObject({
+      phase: 'drafting',
+      activeSeatId: hostSeatId,
+      version: 4,
+    });
+  });
+
+  it('keeps a final draft pending until finalized, scores the round once, and authorizes only the next starter to continue', async () => {
+    const manager = new RoomManager({
+      repository: new InMemoryGameRepository(),
+      random: () => 0,
+      shuffle: (items) => [...items],
+    });
+    const url = await startServer({ undoWindowMs: 1_000, manager });
+    const host = await connect(url);
+    const guest = await connect(url);
+    host.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 'f-create',
+      payload: { displayName: 'Host' },
+    });
+    const created = await host.next('room.created');
+    const roomId = created.roomId as string;
+    guest.send({
+      v: 1,
+      type: 'room.join',
+      requestId: 'f-join',
+      roomId,
+      payload: { displayName: 'Guest' },
+    });
+    await guest.next('room.joined');
+    await host.next('presence.changed');
+    await host.next('game.snapshot');
+    host.send({
+      v: 1,
+      type: 'game.start',
+      requestId: 'f-start',
+      roomId,
+      expectedVersion: 1,
+      payload: {},
+    });
+    await host.next('request.accepted');
+    await host.next('game.snapshot');
+    const room = manager.getRoom(roomId)!;
+    const state = room.state!;
+    const spareFactoryTiles = state.factories.flat().slice(1);
+    state.factories = [['blue'], [], [], [], []];
+    state.center = [];
+    state.bag.push(...spareFactoryTiles);
+
+    host.send({
+      v: 1,
+      type: 'game.draft',
+      requestId: 'f-draft',
+      roomId,
+      expectedVersion: 2,
+      payload: {
+        source: { kind: 'factory', factoryIndex: 0 },
+        color: 'blue',
+        destination: { kind: 'pattern', row: 0 },
+      },
+    });
+    await host.next('request.accepted');
+    const pending = await host.next('game.pendingMove');
+    const pendingVersion = pending.version as number;
+    const pendingSnapshot = await host.next('game.snapshot');
+    const pendingGame = (
+      pendingSnapshot.payload as {
+        game: {
+          phase: string;
+          players: Array<{
+            board: { wall: unknown[][]; patternLines: Array<unknown> };
+          }>;
+        };
+      }
+    ).game;
+    expect(pendingGame.phase).toBe('pendingUndo');
+    expect(pendingGame.players[0].board.patternLines[0]).toMatchObject({
+      color: 'blue',
+      count: 1,
+    });
+    expect(
+      pendingGame.players[0].board.wall.flat().every((cell) => cell === null),
+    ).toBe(true);
+    host.send({
+      v: 1,
+      type: 'game.finishTurn',
+      requestId: 'f-finish',
+      roomId,
+      expectedVersion: pendingVersion,
+      payload: {},
+    });
+    await host.next('request.accepted');
+    const summary = await host.next('round.summary');
+    expect(summary.version).toBe(pendingVersion + 1);
+    const finalSnapshot = await host.next('game.snapshot');
+    expect(
+      (finalSnapshot.payload as { game: { phase: string } }).game.phase,
+    ).toBe('roundSummary');
+    expect(room.state?.players[0].board.wall[0][0]).toBe('blue');
+    guest.send({
+      v: 1,
+      type: 'round.continue',
+      requestId: 'f-not-starter',
+      roomId,
+      expectedVersion: room.version,
+      payload: {},
+    });
+    expect((await guest.next('request.rejected')).payload).toMatchObject({
+      code: 'NOT_STARTER',
+    });
+    host.send({
+      v: 1,
+      type: 'round.continue',
+      requestId: 'f-continue',
+      roomId,
+      expectedVersion: room.version,
+      payload: {},
+    });
+    await host.next('request.accepted');
+    expect((await host.next('game.snapshot')).payload).toMatchObject({
+      game: { phase: 'drafting', round: 2 },
+    });
+  });
+
+  it('automatically finalizes an unchanged pending action when its undo deadline expires', async () => {
+    const manager = new RoomManager({
+      repository: new InMemoryGameRepository(),
+      random: () => 0,
+      shuffle: (items) => [...items],
+    });
+    const url = await startServer({ undoWindowMs: 60, manager });
+    const host = await connect(url);
+    const guest = await connect(url);
+    host.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 't-create',
+      payload: { displayName: 'Host' },
+    });
+    const created = await host.next('room.created');
+    const roomId = created.roomId as string;
+    const hostSeatId = (created.payload as { seatId: string }).seatId;
+    guest.send({
+      v: 1,
+      type: 'room.join',
+      requestId: 't-join',
+      roomId,
+      payload: { displayName: 'Guest' },
+    });
+    await guest.next('room.joined');
+    await host.next('presence.changed');
+    await host.next('game.snapshot');
+    host.send({
+      v: 1,
+      type: 'game.start',
+      requestId: 't-start',
+      roomId,
+      expectedVersion: 1,
+      payload: {},
+    });
+    await host.next('request.accepted');
+    await host.next('game.snapshot');
+    host.send({
+      v: 1,
+      type: 'game.draft',
+      requestId: 't-draft',
+      roomId,
+      expectedVersion: 2,
+      payload: {
+        source: { kind: 'factory', factoryIndex: 0 },
+        color: 'blue',
+        destination: { kind: 'pattern', row: 0 },
+      },
+    });
+    await host.next('request.accepted');
+    const pending = await host.next('game.pendingMove');
+    const pendingVersion = pending.version as number;
+    expect((await host.next('game.snapshot')).payload).toMatchObject({
+      game: { phase: 'pendingUndo', version: pendingVersion },
+    });
+    const resolved = await host.next('game.snapshot', 1_000);
+    expect(resolved.version).toBe(pendingVersion + 1);
+    expect((resolved.payload as { game: { phase: string } }).game.phase).toBe(
+      'drafting',
+    );
+    expect(manager.getRoom(roomId)?.pendingMove).toBeNull();
+    expect(manager.getRoom(roomId)?.state?.activeSeatId).not.toBe(hostSeatId);
+  });
+
+  it('auto-advances only for a disconnected starter and cancels that timer after recovery', async () => {
+    const manager = new RoomManager({
+      repository: new InMemoryGameRepository(),
+      random: () => 0,
+      shuffle: (items) => [...items],
+    });
+    const url = await startServer({
+      undoWindowMs: 1_000,
+      continueDelayMs: 100,
+      manager,
+    });
+    const host = await connect(url);
+    const guest = await connect(url);
+    host.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 'a-create',
+      payload: { displayName: 'Host' },
+    });
+    const created = await host.next('room.created');
+    const roomId = created.roomId as string;
+    guest.send({
+      v: 1,
+      type: 'room.join',
+      requestId: 'a-join',
+      roomId,
+      payload: { displayName: 'Guest' },
+    });
+    const joined = await guest.next('room.joined');
+    const recoveryCode = (joined.payload as { recoveryCode: string })
+      .recoveryCode;
+    const guestSeatId = (joined.payload as { seatId: string }).seatId;
+    await host.next('presence.changed');
+    await host.next('game.snapshot');
+    host.send({
+      v: 1,
+      type: 'game.start',
+      requestId: 'a-start',
+      roomId,
+      expectedVersion: 1,
+      payload: {},
+    });
+    await host.next('request.accepted');
+    await host.next('game.snapshot');
+    const room = manager.getRoom(roomId)!;
+    const state = room.state!;
+    const spareFactoryTiles = state.factories.flat();
+    state.factories = [[], [], [], [], []];
+    state.center = ['blue'];
+    state.bag.push(...spareFactoryTiles.slice(1));
+    state.activeSeatId = guestSeatId;
+
+    guest.send({
+      v: 1,
+      type: 'game.draft',
+      requestId: 'a-draft',
+      roomId,
+      expectedVersion: 2,
+      payload: {
+        source: { kind: 'center' },
+        color: 'blue',
+        destination: { kind: 'pattern', row: 0 },
+      },
+    });
+    await guest.next('request.accepted');
+    const pending = await guest.next('game.pendingMove');
+    await guest.next('game.snapshot');
+    guest.send({
+      v: 1,
+      type: 'game.finishTurn',
+      requestId: 'a-finish',
+      roomId,
+      expectedVersion: pending.version,
+      payload: {},
+    });
+    await guest.next('request.accepted');
+    const summary = await guest.next('round.summary');
+    expect(summary.payload).toMatchObject({
+      nextStartingSeatId: guestSeatId,
+      autoAdvanceAtEpochMs: null,
+    });
+    await guest.next('game.snapshot');
+    await host.next('round.summary');
+    await host.next('game.snapshot');
+
+    guest.socket.close();
+    await host.next('presence.changed');
+    const countdown = await host.next('round.summary');
+    expect(
+      (countdown.payload as { autoAdvanceAtEpochMs: number })
+        .autoAdvanceAtEpochMs,
+    ).toBeGreaterThan(Date.now());
+    const recovered = await connect(url);
+    recovered.send({
+      v: 1,
+      type: 'seat.recover',
+      requestId: 'a-recover',
+      roomId,
+      payload: { recoveryCode },
+    });
+    await recovered.next('seat.recovered');
+    expect((await host.next('presence.changed')).payload).toMatchObject({
+      seatId: guestSeatId,
+      connected: true,
+    });
+    expect((await host.next('round.summary')).payload).toMatchObject({
+      autoAdvanceAtEpochMs: null,
+    });
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(room.state?.phase).toBe('roundSummary');
+
+    recovered.socket.close();
+    expect((await host.next('presence.changed')).payload).toMatchObject({
+      seatId: guestSeatId,
+      connected: false,
+    });
+    await host.next('round.summary');
+    await new Promise((resolve) => setTimeout(resolve, 160));
+    expect(room.state).toMatchObject({
+      phase: 'drafting',
+      round: 2,
+      activeSeatId: guestSeatId,
+    });
+  });
+
+  it('records resignation separately from score victory and lets the host cancel a room', async () => {
+    const url = await startServer();
+    const host = await connect(url);
+    const guest = await connect(url);
+    host.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 'r-create',
+      payload: { displayName: 'Host' },
+    });
+    const created = await host.next('room.created');
+    const roomId = created.roomId as string;
+    const hostSeatId = (created.payload as { seatId: string }).seatId;
+    guest.send({
+      v: 1,
+      type: 'room.join',
+      requestId: 'r-join',
+      roomId,
+      payload: { displayName: 'Guest' },
+    });
+    await guest.next('room.joined');
+    host.send({
+      v: 1,
+      type: 'game.start',
+      requestId: 'r-start',
+      roomId,
+      expectedVersion: 1,
+      payload: {},
+    });
+    await host.next('request.accepted');
+    await host.next('game.snapshot');
+    guest.send({
+      v: 1,
+      type: 'game.resign',
+      requestId: 'r-resign',
+      roomId,
+      expectedVersion: 2,
+      payload: {},
+    });
+    await guest.next('request.accepted');
+    const result = await host.next('game.finished');
+    expect(result.payload).toMatchObject({
+      kind: 'resignation',
+      winners: [hostSeatId],
+    });
+
+    const lobbyHost = await connect(url);
+    lobbyHost.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 'c-create',
+      payload: { displayName: 'Cancel Host' },
+    });
+    const cancelled = await lobbyHost.next('room.created');
+    lobbyHost.send({
+      v: 1,
+      type: 'room.cancel',
+      requestId: 'c-cancel',
+      roomId: cancelled.roomId,
+      expectedVersion: 0,
+      payload: {},
+    });
+    await lobbyHost.next('request.accepted');
+    expect((await lobbyHost.next('room.cancelled')).payload).toMatchObject({
+      hostSeatId: (cancelled.payload as { seatId: string }).seatId,
+    });
+    expect((await lobbyHost.next('game.snapshot')).payload).toMatchObject({
+      cancelled: true,
+    });
   });
 });

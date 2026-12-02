@@ -7,11 +7,21 @@ export interface RoomSeat {
   connectionId: string | null;
 }
 
+export interface PendingMove {
+  actionId: string;
+  actorSeatId: string;
+  beforeState: GameState;
+  expiresAtEpochMs: number;
+  phaseVersion: number;
+}
+
 export interface GameRoom {
   roomId: string;
   hostSeatId: string;
   seats: RoomSeat[];
   state: GameState | null;
+  pendingMove: PendingMove | null;
+  cancelled: boolean;
   version: number;
   createdAt: number;
   lastActivityAt: number;

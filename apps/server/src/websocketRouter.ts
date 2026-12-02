@@ -34,6 +34,8 @@ function send(socket: WebSocket, message: ServerMessage): void {
 export interface WebSocketRouterOptions {
   cleanupIntervalMs?: number;
   heartbeatIntervalMs?: number;
+  undoWindowMs?: number;
+  continueDelayMs?: number;
   now?: () => number;
 }
 
@@ -45,7 +47,22 @@ export function attachWebSocketRouter(
   const sockets = new Map<string, WebSocket>();
   const cache = new Map<string, Map<string, ServerMessage[]>>();
   const inflight = new Map<string, Map<string, Promise<void>>>();
+  const pendingTimers = new Map<
+    string,
+    { handle: ReturnType<typeof setTimeout>; actionId: string; version: number }
+  >();
+  const continueTimers = new Map<
+    string,
+    {
+      handle: ReturnType<typeof setTimeout>;
+      version: number;
+      starterSeatId: string;
+      deadline: number;
+    }
+  >();
   const now = options.now ?? Date.now;
+  const undoWindowMs = options.undoWindowMs ?? 3_000;
+  const continueDelayMs = options.continueDelayMs ?? 10_000;
 
   const snapshotMessage = (
     room: ReturnType<RoomManager['getRoom']> & object,
@@ -70,6 +87,148 @@ export function attachWebSocketRouter(
       const socket = sockets.get(seat.connectionId);
       if (socket) send(socket, message);
     }
+  };
+
+  const clearPendingTimer = (roomId: string): void => {
+    const timer = pendingTimers.get(roomId);
+    if (!timer) return;
+    clearTimeout(timer.handle);
+    pendingTimers.delete(roomId);
+  };
+
+  const clearContinueTimer = (roomId: string): void => {
+    const timer = continueTimers.get(roomId);
+    if (!timer) return;
+    clearTimeout(timer.handle);
+    continueTimers.delete(roomId);
+  };
+
+  const schedulePendingTimer = (
+    roomId: string,
+    actionId: string,
+    version: number,
+    expiresAtEpochMs: number,
+  ): void => {
+    clearPendingTimer(roomId);
+    const handle = setTimeout(
+      () => {
+        void manager.serialize(roomId, () => {
+          const currentRoom = manager.getRoom(roomId);
+          const pending = currentRoom?.pendingMove;
+          if (
+            !currentRoom ||
+            !pending ||
+            pending.actionId !== actionId ||
+            pending.phaseVersion !== version ||
+            currentRoom.state?.phase !== 'pendingUndo' ||
+            currentRoom.state.version !== version
+          )
+            return;
+          if (now() < expiresAtEpochMs) {
+            schedulePendingTimer(roomId, actionId, version, expiresAtEpochMs);
+            return;
+          }
+          pendingTimers.delete(roomId);
+          const finalized = manager.finalizePendingMove(
+            roomId,
+            actionId,
+            version,
+          );
+          if (finalized) publishFinalized(finalized.room);
+        });
+      },
+      Math.max(0, expiresAtEpochMs - now()),
+    );
+    handle.unref?.();
+    pendingTimers.set(roomId, { handle, actionId, version });
+  };
+
+  const scheduleContinueTimer = (
+    roomId: string,
+    version: number,
+    starterSeatId: string,
+    deadline: number,
+  ): void => {
+    clearContinueTimer(roomId);
+    const handle = setTimeout(
+      () => {
+        void manager.serialize(roomId, () => {
+          const currentRoom = manager.getRoom(roomId);
+          const state = currentRoom?.state;
+          if (
+            !currentRoom ||
+            !state ||
+            state.phase !== 'roundSummary' ||
+            state.version !== version ||
+            state.nextStartingSeatId !== starterSeatId ||
+            manager.isSeatConnected(roomId, starterSeatId)
+          )
+            return;
+          if (now() < deadline) {
+            scheduleContinueTimer(roomId, version, starterSeatId, deadline);
+            return;
+          }
+          continueTimers.delete(roomId);
+          const advanced = manager.continueDisconnectedRound(
+            roomId,
+            version,
+            starterSeatId,
+          );
+          if (advanced) broadcast(advanced.roomId, snapshotMessage(advanced));
+        });
+      },
+      Math.max(0, deadline - now()),
+    );
+    handle.unref?.();
+    continueTimers.set(roomId, { handle, version, starterSeatId, deadline });
+  };
+
+  const summaryMessage = (
+    room: NonNullable<ReturnType<RoomManager['getRoom']>>,
+    autoAdvanceAtEpochMs: number | null,
+  ): ServerMessage | null => {
+    const summary = room.state?.lastRoundSummary;
+    if (!summary) return null;
+    return {
+      v: PROTOCOL_VERSION,
+      type: 'round.summary',
+      roomId: room.roomId,
+      serverTime: new Date(now()).toISOString(),
+      version: room.version,
+      payload: { ...summary, autoAdvanceAtEpochMs },
+    };
+  };
+
+  const publishFinalized = (
+    room: NonNullable<ReturnType<RoomManager['getRoom']>>,
+  ): void => {
+    if (room.state?.phase === 'roundSummary' && room.state.lastRoundSummary) {
+      const starterSeatId = room.state.lastRoundSummary.nextStartingSeatId;
+      const deadline = manager.isSeatConnected(room.roomId, starterSeatId)
+        ? null
+        : now() + continueDelayMs;
+      if (deadline !== null)
+        scheduleContinueTimer(
+          room.roomId,
+          room.version,
+          starterSeatId,
+          deadline,
+        );
+      const summary = summaryMessage(room, deadline);
+      if (summary) broadcast(room.roomId, summary);
+    }
+    if (room.state?.phase === 'finished' && room.state.result) {
+      clearContinueTimer(room.roomId);
+      broadcast(room.roomId, {
+        v: PROTOCOL_VERSION,
+        type: 'game.finished',
+        roomId: room.roomId,
+        serverTime: new Date(now()).toISOString(),
+        version: room.version,
+        payload: room.state.result,
+      });
+    }
+    broadcast(room.roomId, snapshotMessage(room));
   };
 
   const handle = async (
@@ -149,6 +308,7 @@ export function attachWebSocketRouter(
     }
 
     const message = parsed.data;
+    const targetRoomId = 'roomId' in message ? message.roomId : undefined;
     let finishRequest!: () => void;
     const requestFinished = new Promise<void>((resolveRequest) => {
       finishRequest = resolveRequest;
@@ -290,6 +450,14 @@ export function attachWebSocketRouter(
             },
           });
           extraCacheScope = `seat:${recovery.seatId}`;
+          if (
+            recovery.room.state?.phase === 'roundSummary' &&
+            recovery.room.state.nextStartingSeatId === recovery.seatId
+          ) {
+            clearContinueTimer(recovery.room.roomId);
+            const summary = summaryMessage(recovery.room, null);
+            if (summary) broadcast(recovery.room.roomId, summary, connectionId);
+          }
           if (!recovery.wasConnected) {
             broadcast(
               recovery.room.roomId,
@@ -310,28 +478,171 @@ export function attachWebSocketRouter(
             connectionId,
           );
         });
+      } else if (message.type === 'game.draft') {
+        await manager.serialize(message.roomId, () => {
+          const { seatId } = manager.authorize(message.roomId, connectionId);
+          const pending = manager.submitDraft(
+            message.roomId,
+            seatId,
+            message.expectedVersion,
+            message.payload,
+            undoWindowMs,
+          );
+          sendOwn({
+            v: PROTOCOL_VERSION,
+            type: 'request.accepted',
+            requestId: message.requestId,
+            roomId: pending.room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: pending.room.version,
+            payload: { requestType: message.type },
+          });
+          broadcast(pending.room.roomId, {
+            v: PROTOCOL_VERSION,
+            type: 'game.pendingMove',
+            roomId: pending.room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: pending.room.version,
+            payload: {
+              actionId: pending.actionId,
+              actorSeatId: pending.actorSeatId,
+              expiresAtEpochMs: pending.expiresAtEpochMs,
+            },
+          });
+          broadcast(pending.room.roomId, snapshotMessage(pending.room));
+          schedulePendingTimer(
+            pending.room.roomId,
+            pending.actionId,
+            pending.room.version,
+            pending.expiresAtEpochMs,
+          );
+        });
+      } else if (message.type === 'game.undo') {
+        await manager.serialize(message.roomId, () => {
+          const { seatId } = manager.authorize(message.roomId, connectionId);
+          const room = manager.undoDraft(
+            message.roomId,
+            seatId,
+            message.payload.actionId,
+            message.expectedVersion,
+          );
+          clearPendingTimer(room.roomId);
+          sendOwn({
+            v: PROTOCOL_VERSION,
+            type: 'request.accepted',
+            requestId: message.requestId,
+            roomId: room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: room.version,
+            payload: { requestType: message.type },
+          });
+          broadcast(room.roomId, snapshotMessage(room));
+        });
+      } else if (message.type === 'game.finishTurn') {
+        await manager.serialize(message.roomId, () => {
+          const { seatId } = manager.authorize(message.roomId, connectionId);
+          const finalized = manager.finishTurn(
+            message.roomId,
+            seatId,
+            message.expectedVersion,
+          );
+          clearPendingTimer(finalized.room.roomId);
+          sendOwn({
+            v: PROTOCOL_VERSION,
+            type: 'request.accepted',
+            requestId: message.requestId,
+            roomId: finalized.room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: finalized.room.version,
+            payload: { requestType: message.type },
+          });
+          publishFinalized(finalized.room);
+        });
+      } else if (message.type === 'round.continue') {
+        await manager.serialize(message.roomId, () => {
+          const { seatId } = manager.authorize(message.roomId, connectionId);
+          const room = manager.continueRound(
+            message.roomId,
+            seatId,
+            message.expectedVersion,
+          );
+          clearContinueTimer(room.roomId);
+          sendOwn({
+            v: PROTOCOL_VERSION,
+            type: 'request.accepted',
+            requestId: message.requestId,
+            roomId: room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: room.version,
+            payload: { requestType: message.type },
+          });
+          broadcast(room.roomId, snapshotMessage(room));
+        });
+      } else if (message.type === 'game.resign') {
+        await manager.serialize(message.roomId, () => {
+          const { seatId } = manager.authorize(message.roomId, connectionId);
+          const room = manager.resign(
+            message.roomId,
+            seatId,
+            message.expectedVersion,
+          );
+          clearPendingTimer(room.roomId);
+          clearContinueTimer(room.roomId);
+          sendOwn({
+            v: PROTOCOL_VERSION,
+            type: 'request.accepted',
+            requestId: message.requestId,
+            roomId: room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: room.version,
+            payload: { requestType: message.type },
+          });
+          publishFinalized(room);
+        });
+      } else if (message.type === 'room.cancel') {
+        await manager.serialize(message.roomId, () => {
+          const { seatId } = manager.authorize(message.roomId, connectionId);
+          const room = manager.cancelRoom(
+            message.roomId,
+            seatId,
+            message.expectedVersion,
+          );
+          clearPendingTimer(room.roomId);
+          clearContinueTimer(room.roomId);
+          sendOwn({
+            v: PROTOCOL_VERSION,
+            type: 'request.accepted',
+            requestId: message.requestId,
+            roomId: room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: room.version,
+            payload: { requestType: message.type },
+          });
+          broadcast(room.roomId, {
+            v: PROTOCOL_VERSION,
+            type: 'room.cancelled',
+            roomId: room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: room.version,
+            payload: { hostSeatId: room.hostSeatId },
+          });
+          broadcast(room.roomId, snapshotMessage(room));
+        });
       } else {
-        if ('roomId' in message)
-          manager.authorize(message.roomId, connectionId);
         reject(
           'NOT_IMPLEMENTED',
           'This command is defined in the protocol and will be enabled in its assigned milestone.',
-          'roomId' in message ? message.roomId : undefined,
+          targetRoomId,
         );
       }
     } catch (error) {
       if (error instanceof RoomManagerError)
-        reject(
-          error.code,
-          error.message,
-          'roomId' in message ? message.roomId : undefined,
-          error.currentVersion,
-        );
+        reject(error.code, error.message, targetRoomId, error.currentVersion);
       else
         reject(
           'INTERNAL_ERROR',
           'The request could not be completed safely.',
-          'roomId' in message ? message.roomId : undefined,
+          targetRoomId,
         );
     }
     remember(requestScope, message.requestId, ownMessages);
@@ -373,6 +684,20 @@ export function attachWebSocketRouter(
         payload: { seatId: disconnected.seatId, connected: false },
       };
       broadcast(room.roomId, presence);
+      if (
+        room.state?.phase === 'roundSummary' &&
+        room.state.nextStartingSeatId === disconnected.seatId
+      ) {
+        const deadline = now() + continueDelayMs;
+        scheduleContinueTimer(
+          room.roomId,
+          room.state.version,
+          disconnected.seatId,
+          deadline,
+        );
+        const summary = summaryMessage(room, deadline);
+        if (summary) broadcast(room.roomId, summary);
+      }
       broadcast(room.roomId, snapshotMessage(room));
     });
   });
@@ -394,6 +719,8 @@ export function attachWebSocketRouter(
               payload: { reason: 'idle' },
             };
             broadcast(room.roomId, notice);
+            clearPendingTimer(room.roomId);
+            clearContinueTimer(room.roomId);
             manager.deleteRoom(room.roomId);
           }
           const activeSeatScopes = new Set(
@@ -469,5 +796,9 @@ export function attachWebSocketRouter(
   return () => {
     if (cleanupTimer) clearInterval(cleanupTimer);
     if (heartbeatTimer) clearInterval(heartbeatTimer);
+    for (const timer of pendingTimers.values()) clearTimeout(timer.handle);
+    for (const timer of continueTimers.values()) clearTimeout(timer.handle);
+    pendingTimers.clear();
+    continueTimers.clear();
   };
 }
