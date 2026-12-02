@@ -33,6 +33,7 @@ function send(socket: WebSocket, message: ServerMessage): void {
 
 export interface WebSocketRouterOptions {
   cleanupIntervalMs?: number;
+  heartbeatIntervalMs?: number;
   now?: () => number;
 }
 
@@ -99,15 +100,16 @@ export function attachWebSocketRouter(
       typeof raw.requestId === 'string'
         ? raw.requestId
         : 'invalid';
-    const cached = cache.get(connectionId)?.get(requestId);
+    const requestScope = scopeFor(connectionId, raw);
+    const cached = cache.get(requestScope)?.get(requestId);
     if (cached) {
       for (const message of cached) send(socket, message);
       return;
     }
-    const pending = inflight.get(connectionId)?.get(requestId);
+    const pending = inflight.get(requestScope)?.get(requestId);
     if (pending) {
       await pending;
-      for (const message of cache.get(connectionId)?.get(requestId) ?? [])
+      for (const message of cache.get(requestScope)?.get(requestId) ?? [])
         send(socket, message);
       return;
     }
@@ -142,7 +144,7 @@ export function attachWebSocketRouter(
         },
       };
       send(socket, rejected);
-      remember(connectionId, requestId, [rejected]);
+      remember(requestScope, requestId, [rejected]);
       return;
     }
 
@@ -151,10 +153,11 @@ export function attachWebSocketRouter(
     const requestFinished = new Promise<void>((resolveRequest) => {
       finishRequest = resolveRequest;
     });
-    const requestMap = inflight.get(connectionId) ?? new Map();
+    const requestMap = inflight.get(requestScope) ?? new Map();
     requestMap.set(message.requestId, requestFinished);
-    inflight.set(connectionId, requestMap);
+    inflight.set(requestScope, requestMap);
     const ownMessages: ServerMessage[] = [];
+    let extraCacheScope: string | undefined;
     const sendOwn = (outgoing: ServerMessage) => {
       ownMessages.push(outgoing);
       send(socket, outgoing);
@@ -183,10 +186,11 @@ export function attachWebSocketRouter(
 
     try {
       if (message.type === 'room.create') {
-        const room = manager.createRoom(
+        const grant = manager.createRoom(
           message.payload.displayName,
           connectionId,
         );
+        const { room } = grant;
         sendOwn({
           v: PROTOCOL_VERSION,
           type: 'room.created',
@@ -195,17 +199,19 @@ export function attachWebSocketRouter(
           serverTime: new Date(now()).toISOString(),
           version: room.version,
           payload: {
-            seatId: room.hostSeatId,
+            seatId: grant.seatId,
+            recoveryCode: grant.recoveryCode,
             snapshot: manager.snapshot(room),
           },
         });
       } else if (message.type === 'room.join') {
         await manager.serialize(message.roomId, () => {
-          const room = manager.joinRoom(
+          const grant = manager.joinRoom(
             message.roomId,
             message.payload.displayName,
             connectionId,
           );
+          const { room } = grant;
           sendOwn({
             v: PROTOCOL_VERSION,
             type: 'room.joined',
@@ -214,7 +220,8 @@ export function attachWebSocketRouter(
             serverTime: new Date(now()).toISOString(),
             version: room.version,
             payload: {
-              seatId: room.seats[1].seatId,
+              seatId: grant.seatId,
+              recoveryCode: grant.recoveryCode,
               snapshot: manager.snapshot(room),
             },
           });
@@ -254,15 +261,60 @@ export function attachWebSocketRouter(
       } else if (message.type === 'room.sync') {
         const room = manager.syncRoom(message.roomId, connectionId);
         sendOwn(snapshotMessage(room));
+      } else if (message.type === 'seat.recover') {
+        await manager.serialize(message.roomId, () => {
+          const recovery = manager.recoverSeat(
+            message.roomId,
+            message.payload.recoveryCode,
+            connectionId,
+            peerIpFor(connectionId),
+          );
+          if (
+            recovery.displacedConnectionId &&
+            recovery.displacedConnectionId !== connectionId
+          ) {
+            sockets
+              .get(recovery.displacedConnectionId)
+              ?.close(4001, 'Seat recovered');
+          }
+          sendOwn({
+            v: PROTOCOL_VERSION,
+            type: 'seat.recovered',
+            requestId: message.requestId,
+            roomId: recovery.room.roomId,
+            serverTime: new Date(now()).toISOString(),
+            version: recovery.room.version,
+            payload: {
+              seatId: recovery.seatId,
+              snapshot: manager.snapshot(recovery.room),
+            },
+          });
+          extraCacheScope = `seat:${recovery.seatId}`;
+          if (!recovery.wasConnected) {
+            broadcast(
+              recovery.room.roomId,
+              {
+                v: PROTOCOL_VERSION,
+                type: 'presence.changed',
+                roomId: recovery.room.roomId,
+                serverTime: new Date(now()).toISOString(),
+                version: recovery.room.version,
+                payload: { seatId: recovery.seatId, connected: true },
+              },
+              connectionId,
+            );
+          }
+          broadcast(
+            recovery.room.roomId,
+            snapshotMessage(recovery.room),
+            connectionId,
+          );
+        });
       } else {
         if ('roomId' in message)
           manager.authorize(message.roomId, connectionId);
-        const errorCode =
-          message.type === 'seat.recover'
-            ? 'NOT_IMPLEMENTED'
-            : 'NOT_IMPLEMENTED';
         reject(
-          errorCode,
+          'NOT_IMPLEMENTED',
           'This command is defined in the protocol and will be enabled in its assigned milestone.',
           'roomId' in message ? message.roomId : undefined,
         );
@@ -282,16 +334,18 @@ export function attachWebSocketRouter(
           'roomId' in message ? message.roomId : undefined,
         );
     }
-    remember(connectionId, message.requestId, ownMessages);
+    remember(requestScope, message.requestId, ownMessages);
+    if (extraCacheScope)
+      remember(extraCacheScope, message.requestId, ownMessages);
     requestMap.delete(message.requestId);
     finishRequest();
   };
 
-  webSocketServer.on('connection', (socket) => {
+  const peerIps = new Map<string, string>();
+  webSocketServer.on('connection', (socket, request) => {
     const connectionId = randomUUID();
     sockets.set(connectionId, socket);
-    cache.set(connectionId, new Map());
-    inflight.set(connectionId, new Map());
+    peerIps.set(connectionId, request.socket.remoteAddress ?? 'unknown');
     send(socket, {
       v: PROTOCOL_VERSION,
       type: 'server.hello',
@@ -304,8 +358,9 @@ export function attachWebSocketRouter(
     socket.on('close', () => {
       const disconnected = manager.disconnect(connectionId);
       sockets.delete(connectionId);
-      cache.delete(connectionId);
-      inflight.delete(connectionId);
+      cache.delete(`connection:${connectionId}`);
+      inflight.delete(`connection:${connectionId}`);
+      peerIps.delete(connectionId);
       if (!disconnected) return;
       const room = manager.getRoom(disconnected.roomId);
       if (!room) return;
@@ -341,23 +396,78 @@ export function attachWebSocketRouter(
             broadcast(room.roomId, notice);
             manager.deleteRoom(room.roomId);
           }
+          const activeSeatScopes = new Set(
+            manager
+              .allRooms()
+              .flatMap((room) =>
+                room.seats.map((seat) => `seat:${seat.seatId}`),
+              ),
+          );
+          for (const scope of cache.keys()) {
+            if (scope.startsWith('seat:') && !activeSeatScopes.has(scope))
+              cache.delete(scope);
+          }
+          for (const scope of inflight.keys()) {
+            if (scope.startsWith('seat:') && !activeSeatScopes.has(scope))
+              inflight.delete(scope);
+          }
         }, cleanupIntervalMs)
       : null;
   cleanupTimer?.unref();
 
+  const aliveSockets = new WeakSet<WebSocket>();
+  for (const socket of webSocketServer.clients) aliveSockets.add(socket);
+  webSocketServer.on('connection', (socket) => {
+    aliveSockets.add(socket);
+    socket.on('pong', () => aliveSockets.add(socket));
+  });
+  const heartbeatIntervalMs = options.heartbeatIntervalMs ?? 30_000;
+  const heartbeatTimer =
+    heartbeatIntervalMs > 0
+      ? setInterval(() => {
+          for (const socket of webSocketServer.clients) {
+            if (!aliveSockets.has(socket)) {
+              socket.terminate();
+              continue;
+            }
+            aliveSockets.delete(socket);
+            socket.ping();
+          }
+        }, heartbeatIntervalMs)
+      : null;
+  heartbeatTimer?.unref();
+
   function remember(
-    connectionId: string,
+    scope: string,
     requestId: string,
     messages: ServerMessage[],
   ): void {
-    const requests = cache.get(connectionId);
-    if (!requests || requestId === 'invalid') return;
+    if (requestId === 'invalid') return;
+    const requests = cache.get(scope) ?? new Map<string, ServerMessage[]>();
     requests.set(requestId, [...messages]);
+    cache.set(scope, requests);
     while (requests.size > MAX_CACHED_REQUESTS)
       requests.delete(requests.keys().next().value!);
   }
 
+  function scopeFor(connectionId: string, raw: unknown): string {
+    const type =
+      typeof raw === 'object' && raw !== null && 'type' in raw
+        ? raw.type
+        : undefined;
+    if (type === 'room.create' || type === 'room.join')
+      return `connection:${connectionId}`;
+    const binding = manager.binding(connectionId);
+    if (binding) return `seat:${binding.seatId}`;
+    return `connection:${connectionId}`;
+  }
+
+  function peerIpFor(connectionId: string): string {
+    return peerIps.get(connectionId) ?? 'unknown';
+  }
+
   return () => {
     if (cleanupTimer) clearInterval(cleanupTimer);
+    if (heartbeatTimer) clearInterval(heartbeatTimer);
   };
 }

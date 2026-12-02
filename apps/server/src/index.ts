@@ -10,7 +10,10 @@ export interface TileworksServerOptions {
   port?: number;
   host?: string;
   cleanupIntervalMs?: number;
+  heartbeatIntervalMs?: number;
   manager?: RoomManager;
+  allowedOrigins?: string[];
+  allowMissingOrigin?: boolean;
 }
 
 export function createTileworksServer(options: TileworksServerOptions = {}) {
@@ -31,11 +34,36 @@ export function createTileworksServer(options: TileworksServerOptions = {}) {
     response.end();
   });
   const webSocketServer = new WebSocketServer({
-    server: httpServer,
+    noServer: true,
     maxPayload: 64 * 1024,
+  });
+  const allowedOrigins = new Set(
+    options.allowedOrigins ??
+      (process.env.ALLOWED_ORIGINS
+        ? process.env.ALLOWED_ORIGINS.split(',')
+            .map((origin) => origin.trim())
+            .filter(Boolean)
+        : ['http://localhost:3000', 'http://127.0.0.1:3000']),
+  );
+  const allowMissingOrigin =
+    options.allowMissingOrigin ?? process.env.ALLOW_MISSING_ORIGIN !== 'false';
+  httpServer.on('upgrade', (request, socket, head) => {
+    const origin = request.headers.origin;
+    if (
+      (origin && !allowedOrigins.has(origin)) ||
+      (!origin && !allowMissingOrigin)
+    ) {
+      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
+      socket.destroy();
+      return;
+    }
+    webSocketServer.handleUpgrade(request, socket, head, (webSocket) => {
+      webSocketServer.emit('connection', webSocket, request);
+    });
   });
   const detachRouter = attachWebSocketRouter(webSocketServer, manager, {
     cleanupIntervalMs: options.cleanupIntervalMs,
+    heartbeatIntervalMs: options.heartbeatIntervalMs,
   });
 
   const listen = (): Promise<Server> =>

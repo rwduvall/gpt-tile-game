@@ -1,4 +1,10 @@
-import { randomBytes, randomUUID, randomInt } from 'node:crypto';
+import {
+  createHash,
+  randomBytes,
+  randomUUID,
+  randomInt,
+  timingSafeEqual,
+} from 'node:crypto';
 import {
   createGameState,
   fisherYatesShuffle,
@@ -17,6 +23,8 @@ import type {
 } from './repositories/GameRepository.js';
 
 export const ROOM_IDLE_TTL_MS = 30 * 60 * 1000;
+export const RECOVERY_WINDOW_MS = 15 * 60 * 1000;
+export const MAX_RECOVERY_ATTEMPTS = 5;
 
 export type RoomErrorCode =
   | 'INVALID_REQUEST'
@@ -25,7 +33,9 @@ export type RoomErrorCode =
   | 'NAME_INVALID'
   | 'NOT_AUTHORIZED'
   | 'ROOM_NOT_READY'
-  | 'STALE_VERSION';
+  | 'STALE_VERSION'
+  | 'RECOVERY_FAILED'
+  | 'RATE_LIMITED';
 
 export class RoomManagerError extends Error {
   constructor(
@@ -45,6 +55,7 @@ export interface RoomManagerOptions {
   shuffle?: ShuffleFunction<TileColor>;
   generateRoomId?: () => string;
   generateSeatId?: () => string;
+  generateRecoveryCode?: () => string;
 }
 
 interface ConnectionBinding {
@@ -52,8 +63,45 @@ interface ConnectionBinding {
   seatId: string;
 }
 
+export interface RoomSeatGrant {
+  room: GameRoom;
+  seatId: string;
+  recoveryCode: string;
+}
+
+export interface SeatRecovery {
+  room: GameRoom;
+  seatId: string;
+  displacedConnectionId: string | null;
+  wasConnected: boolean;
+}
+
 function cryptoRandom(): number {
   return randomInt(0, 0x1_0000_0000) / 0x1_0000_0000;
+}
+
+const BASE32_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+
+function createRecoveryCode(): string {
+  const bytes = randomBytes(20);
+  let bits = 0;
+  let value = 0;
+  let encoded = '';
+  for (const byte of bytes) {
+    value = (value << 8) | byte;
+    bits += 8;
+    while (bits >= 5) {
+      encoded += BASE32_ALPHABET[(value >>> (bits - 5)) & 31];
+      bits -= 5;
+    }
+  }
+  if (bits > 0) encoded += BASE32_ALPHABET[(value << (5 - bits)) & 31];
+  return encoded.match(/.{1,4}/gu)!.join('-');
+}
+
+function recoveryHash(code: string): Buffer {
+  const normalized = code.replace(/[\s-]/gu, '').toUpperCase();
+  return createHash('sha256').update(normalized).digest();
 }
 
 function validDisplayName(name: string): string {
@@ -80,7 +128,13 @@ export class RoomManager {
   private readonly shuffle: ShuffleFunction<TileColor>;
   private readonly generateRoomId: () => string;
   private readonly generateSeatId: () => string;
+  private readonly generateRecoveryCode: () => string;
   private readonly connections = new Map<string, ConnectionBinding>();
+  private readonly recoveryHashes = new Map<string, Buffer>();
+  private readonly recoveryAttempts = new Map<
+    string,
+    { count: number; expiresAt: number }
+  >();
   private readonly queues = new Map<string, Promise<unknown>>();
 
   constructor(private readonly options: RoomManagerOptions) {
@@ -90,6 +144,8 @@ export class RoomManager {
     this.generateRoomId =
       options.generateRoomId ?? (() => randomBytes(24).toString('base64url'));
     this.generateSeatId = options.generateSeatId ?? randomUUID;
+    this.generateRecoveryCode =
+      options.generateRecoveryCode ?? createRecoveryCode;
   }
 
   serialize<T>(roomId: string, task: () => Promise<T> | T): Promise<T> {
@@ -105,7 +161,7 @@ export class RoomManager {
     return next;
   }
 
-  createRoom(displayName: string, connectionId: string): GameRoom {
+  createRoom(displayName: string, connectionId: string): RoomSeatGrant {
     this.cleanupExpired();
     if (this.connections.has(connectionId))
       throw new RoomManagerError(
@@ -122,6 +178,8 @@ export class RoomManager {
       connected: true,
       connectionId,
     };
+    const recoveryCode = this.generateRecoveryCode();
+    this.recoveryHashes.set(seat.seatId, recoveryHash(recoveryCode));
     const room: GameRoom = {
       roomId: id,
       hostSeatId: seat.seatId,
@@ -133,14 +191,14 @@ export class RoomManager {
     };
     this.options.repository.create(room);
     this.connections.set(connectionId, { roomId: id, seatId: seat.seatId });
-    return room;
+    return { room, seatId: seat.seatId, recoveryCode };
   }
 
   joinRoom(
     roomId: string,
     displayName: string,
     connectionId: string,
-  ): GameRoom {
+  ): RoomSeatGrant {
     this.cleanupExpired();
     if (this.connections.has(connectionId))
       throw new RoomManagerError(
@@ -157,11 +215,60 @@ export class RoomManager {
       connected: true,
       connectionId,
     };
+    const recoveryCode = this.generateRecoveryCode();
+    this.recoveryHashes.set(seat.seatId, recoveryHash(recoveryCode));
     room.seats.push(seat);
     room.version += 1;
     room.lastActivityAt = this.now();
     this.connections.set(connectionId, { roomId, seatId: seat.seatId });
-    return room;
+    return { room, seatId: seat.seatId, recoveryCode };
+  }
+
+  recoverSeat(
+    roomId: string,
+    recoveryCode: string,
+    connectionId: string,
+    rateLimitKey: string,
+  ): SeatRecovery {
+    if (this.connections.has(connectionId))
+      throw new RoomManagerError(
+        'INVALID_REQUEST',
+        'This connection already occupies a room seat.',
+      );
+    const room = this.requireRoom(roomId);
+    const attemptKeys = [
+      `room:${roomId}:ip:${rateLimitKey}`,
+      `room:${roomId}:connection:${connectionId}`,
+    ];
+    this.checkRecoveryRateLimit(attemptKeys);
+    const candidateHash = recoveryHash(recoveryCode);
+    const dummyHash = Buffer.alloc(32, 0);
+    let matchedSeat: RoomSeat | null = null;
+    for (const seat of room.seats) {
+      const expectedHash = this.recoveryHashes.get(seat.seatId) ?? dummyHash;
+      if (timingSafeEqual(candidateHash, expectedHash)) matchedSeat = seat;
+    }
+    if (!matchedSeat) {
+      this.recordRecoveryFailure(attemptKeys);
+      throw new RoomManagerError(
+        'RECOVERY_FAILED',
+        'The recovery code is invalid or expired.',
+      );
+    }
+    for (const key of attemptKeys) this.recoveryAttempts.delete(key);
+    const displacedConnectionId = matchedSeat.connectionId;
+    const wasConnected = matchedSeat.connected;
+    if (displacedConnectionId) this.connections.delete(displacedConnectionId);
+    matchedSeat.connectionId = connectionId;
+    matchedSeat.connected = true;
+    this.connections.set(connectionId, { roomId, seatId: matchedSeat.seatId });
+    room.lastActivityAt = this.now();
+    return {
+      room,
+      seatId: matchedSeat.seatId,
+      displacedConnectionId,
+      wasConnected,
+    };
   }
 
   startGame(roomId: string, seatId: string, expectedVersion: number): GameRoom {
@@ -235,10 +342,7 @@ export class RoomManager {
     const expired: string[] = [];
     for (const room of this.options.repository.all()) {
       if (now - room.lastActivityAt < ROOM_IDLE_TTL_MS) continue;
-      for (const seat of room.seats) {
-        if (seat.connectionId) this.connections.delete(seat.connectionId);
-      }
-      this.options.repository.delete(room.roomId);
+      this.deleteRoom(room.roomId);
       expired.push(room.roomId);
     }
     return expired;
@@ -257,6 +361,10 @@ export class RoomManager {
     if (!room) return false;
     for (const seat of room.seats) {
       if (seat.connectionId) this.connections.delete(seat.connectionId);
+      this.recoveryHashes.delete(seat.seatId);
+    }
+    for (const key of this.recoveryAttempts.keys()) {
+      if (key.startsWith(`room:${roomId}:`)) this.recoveryAttempts.delete(key);
     }
     return this.options.repository.delete(roomId);
   }
@@ -308,6 +416,38 @@ export class RoomManager {
       );
     }
     return room;
+  }
+
+  private checkRecoveryRateLimit(keys: string[]): void {
+    const now = this.now();
+    for (const key of keys) {
+      const bucket = this.recoveryAttempts.get(key);
+      if (!bucket) continue;
+      if (bucket.expiresAt <= now) {
+        this.recoveryAttempts.delete(key);
+        continue;
+      }
+      if (bucket.count >= MAX_RECOVERY_ATTEMPTS)
+        throw new RoomManagerError(
+          'RATE_LIMITED',
+          'Too many recovery attempts. Try again later.',
+        );
+    }
+  }
+
+  private recordRecoveryFailure(keys: string[]): void {
+    const now = this.now();
+    for (const key of keys) {
+      const existing = this.recoveryAttempts.get(key);
+      if (!existing || existing.expiresAt <= now) {
+        this.recoveryAttempts.set(key, {
+          count: 1,
+          expiresAt: now + RECOVERY_WINDOW_MS,
+        });
+      } else {
+        existing.count += 1;
+      }
+    }
   }
 
   private checkVersion(room: GameRoom, expectedVersion: number): void {

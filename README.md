@@ -1,6 +1,6 @@
 # Tileworks
 
-Tileworks is a local-first, two-human-player tile drafting game. The pure engine through Milestone 4 and versioned two-seat WebSocket rooms through Milestone 5 are in place. The browser UI, recovery, and turn controls are planned for later milestones.
+Tileworks is a local-first, two-human-player tile drafting game. The pure engine through Milestone 4, versioned two-seat WebSocket rooms, and manual seat recovery through Milestone 6 are in place. The browser UI and authoritative turn controls are planned for later milestones.
 
 ## Requirements
 
@@ -16,7 +16,9 @@ pnpm dev
 
 This starts the Next.js app at <http://localhost:3000> and the standalone WebSocket server at <http://localhost:3001>. Set `WEB_PORT` or `PORT` to change the ports. `NEXT_PUBLIC_WS_URL` is reserved for the browser connection in a later milestone.
 
-The server exposes `GET /health` and a version 1 WebSocket protocol at `ws://localhost:3001`. Room creation, joining, starting, presence, and snapshots are implemented; the browser homepage remains a scaffold.
+The server exposes `GET /health` and a version 1 WebSocket protocol at `ws://localhost:3001`. Room creation, joining, starting, presence, snapshots, and recovery are implemented; the browser homepage remains a scaffold.
+
+Set `ALLOWED_ORIGINS` to a comma-separated origin allow-list for WebSocket upgrades. `ALLOW_MISSING_ORIGIN=false` also requires an Origin header; local development defaults to `localhost:3000` and `127.0.0.1:3000` while allowing native clients without an Origin header.
 
 ## Checks
 
@@ -27,7 +29,7 @@ pnpm format:check
 pnpm test
 ```
 
-Vitest covers setup, drafting, round resolution, protocol schemas, room lifecycle, and live WebSocket integration. Browser end-to-end coverage is planned for a later milestone.
+Vitest covers setup, drafting, round resolution, protocol schemas, room lifecycle, recovery, rate limits, origins, heartbeat, and live WebSocket integration. Browser end-to-end coverage is planned for a later milestone.
 
 ## Project structure
 

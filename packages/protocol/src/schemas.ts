@@ -265,7 +265,11 @@ const serverMessages = [
       type: z.literal('room.created'),
       requestId,
       payload: z
-        .object({ seatId: z.string(), snapshot: publicRoomSnapshotSchema })
+        .object({
+          seatId: z.string(),
+          recoveryCode: z.string().min(16),
+          snapshot: publicRoomSnapshotSchema,
+        })
         .strict(),
     })
     .strict(),
@@ -275,7 +279,11 @@ const serverMessages = [
       type: z.literal('room.joined'),
       requestId,
       payload: z
-        .object({ seatId: z.string(), snapshot: publicRoomSnapshotSchema })
+        .object({
+          seatId: z.string(),
+          recoveryCode: z.string().min(16),
+          snapshot: publicRoomSnapshotSchema,
+        })
         .strict(),
     })
     .strict(),

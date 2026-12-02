@@ -75,11 +75,14 @@ describe('WebSocket room lifecycle', () => {
     for (const server of servers.splice(0)) await server.close();
   });
 
-  async function startServer() {
+  async function startServer(
+    options: Parameters<typeof createTileworksServer>[0] = {},
+  ) {
     const app = createTileworksServer({
       port: 0,
       host: '127.0.0.1',
       cleanupIntervalMs: 0,
+      ...options,
     });
     servers.push(app);
     await app.listen();
@@ -89,8 +92,8 @@ describe('WebSocket room lifecycle', () => {
     return `ws://127.0.0.1:${address.port}`;
   }
 
-  async function connect(url: string): Promise<TestClient> {
-    const socket = new WebSocket(url);
+  async function connect(url: string, origin?: string): Promise<TestClient> {
+    const socket = new WebSocket(url, origin ? { origin } : {});
     const client = new TestClient(socket);
     clients.push(client);
     await once(socket, 'open');
@@ -214,6 +217,228 @@ describe('WebSocket room lifecycle', () => {
     );
     const room = servers[servers.length - 1].manager.getRoom(roomId);
     expect(room?.seats).toHaveLength(2);
+  });
+
+  it('recovers a disconnected seat with its secret code and restores an authoritative snapshot', async () => {
+    const url = await startServer();
+    const host = await connect(url);
+    const guest = await connect(url);
+    host.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 'recover-create',
+      payload: { displayName: 'Host' },
+    });
+    const created = await host.next('room.created');
+    const roomId = created.roomId as string;
+    const hostGrant = created.payload as {
+      seatId: string;
+      recoveryCode: string;
+    };
+    guest.send({
+      v: 1,
+      type: 'room.join',
+      requestId: 'recover-join',
+      roomId,
+      payload: { displayName: 'Guest' },
+    });
+    const joined = await guest.next('room.joined');
+    await host.next('presence.changed');
+    await host.next('game.snapshot');
+    const guestGrant = joined.payload as {
+      seatId: string;
+      recoveryCode: string;
+    };
+    expect(hostGrant.recoveryCode).toMatch(/^[A-Z2-7]{4}(-[A-Z2-7]{4}){7}$/);
+    expect(guestGrant.recoveryCode).toMatch(/^[A-Z2-7]{4}(-[A-Z2-7]{4}){7}$/);
+
+    host.send({
+      v: 1,
+      type: 'game.start',
+      requestId: 'recover-start',
+      roomId,
+      expectedVersion: 1,
+      payload: {},
+    });
+    await host.next('request.accepted');
+    expect((await host.next('game.snapshot')).payload).toMatchObject({
+      game: { phase: 'drafting' },
+    });
+    expect((await guest.next('game.snapshot')).payload).toMatchObject({
+      game: { phase: 'drafting' },
+    });
+
+    const guestClosed = once(guest.socket, 'close');
+    guest.socket.close();
+    await guestClosed;
+    expect((await host.next('presence.changed')).payload).toMatchObject({
+      seatId: guestGrant.seatId,
+      connected: false,
+    });
+    await host.next('game.snapshot');
+
+    const reclaimed = await connect(url);
+    reclaimed.send({
+      v: 1,
+      type: 'seat.recover',
+      requestId: 'recover-guest',
+      roomId,
+      payload: { recoveryCode: guestGrant.recoveryCode },
+    });
+    const recovered = await reclaimed.next('seat.recovered');
+    expect(recovered.payload).toMatchObject({ seatId: guestGrant.seatId });
+    expect(
+      (
+        recovered.payload as {
+          snapshot: {
+            seats: Array<{ seatId: string; connected: boolean }>;
+            game: { phase: string; version: number };
+          };
+        }
+      ).snapshot.seats.find((seat) => seat.seatId === guestGrant.seatId)
+        ?.connected,
+    ).toBe(true);
+    expect(
+      (
+        recovered.payload as {
+          snapshot: { game: { phase: string; version: number } };
+        }
+      ).snapshot.game,
+    ).toMatchObject({ phase: 'drafting', version: 2 });
+    expect((await host.next('presence.changed')).payload).toMatchObject({
+      seatId: guestGrant.seatId,
+      connected: true,
+    });
+    await host.next('game.snapshot');
+
+    const serialized = JSON.stringify(recovered);
+    expect(serialized).not.toContain('recoveryCode');
+    expect(serialized).not.toContain(guestGrant.recoveryCode);
+    const room = servers[servers.length - 1].manager.getRoom(roomId)!;
+    expect(JSON.stringify(room)).not.toContain(guestGrant.recoveryCode);
+    reclaimed.send({
+      v: 1,
+      type: 'room.sync',
+      requestId: 'sync-reclaimed',
+      roomId,
+      payload: {},
+    });
+    expect((await reclaimed.next('game.snapshot')).payload).toMatchObject({
+      roomId,
+      seats: expect.any(Array),
+    });
+  });
+
+  it('invalidates an old connected socket when a seat is reclaimed elsewhere', async () => {
+    const url = await startServer();
+    const host = await connect(url);
+    const guest = await connect(url);
+    host.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 'takeover-create',
+      payload: { displayName: 'Host' },
+    });
+    const created = await host.next('room.created');
+    const roomId = created.roomId as string;
+    const hostGrant = created.payload as {
+      seatId: string;
+      recoveryCode: string;
+    };
+    guest.send({
+      v: 1,
+      type: 'room.join',
+      requestId: 'takeover-join',
+      roomId,
+      payload: { displayName: 'Guest' },
+    });
+    await guest.next('room.joined');
+    await host.next('presence.changed');
+    await host.next('game.snapshot');
+    const start = {
+      v: 1,
+      type: 'game.start',
+      requestId: 'takeover-start',
+      roomId,
+      expectedVersion: 1,
+      payload: {},
+    };
+    host.send(start);
+    await host.next('request.accepted');
+    await host.next('game.snapshot');
+    await guest.next('game.snapshot');
+    const reclaimed = await connect(url);
+    const hostClosed = once(host.socket, 'close');
+    reclaimed.send({
+      v: 1,
+      type: 'seat.recover',
+      requestId: 'takeover-recover',
+      roomId,
+      payload: { recoveryCode: hostGrant.recoveryCode },
+    });
+    expect((await reclaimed.next('seat.recovered')).payload).toMatchObject({
+      seatId: hostGrant.seatId,
+    });
+    const [closeCode] = await hostClosed;
+    expect(closeCode).toBe(4001);
+    reclaimed.send(start);
+    expect((await reclaimed.next('request.accepted')).version).toBe(2);
+    expect(
+      servers[servers.length - 1].manager.getRoom(roomId)?.state?.version,
+    ).toBe(2);
+  });
+
+  it('throttles repeated invalid recovery codes without revealing whether a seat exists', async () => {
+    const url = await startServer();
+    const host = await connect(url);
+    host.send({
+      v: 1,
+      type: 'room.create',
+      requestId: 'rate-create',
+      payload: { displayName: 'Host' },
+    });
+    const created = await host.next('room.created');
+    const roomId = created.roomId as string;
+    const attacker = await connect(url);
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      attacker.send({
+        v: 1,
+        type: 'seat.recover',
+        requestId: `wrong-${attempt}`,
+        roomId,
+        payload: { recoveryCode: 'AAAAAAAAAAAAAAAA' },
+      });
+      expect((await attacker.next('request.rejected')).payload).toMatchObject({
+        code: 'RECOVERY_FAILED',
+        message: 'The recovery code is invalid or expired.',
+      });
+    }
+    attacker.send({
+      v: 1,
+      type: 'seat.recover',
+      requestId: 'wrong-6',
+      roomId,
+      payload: { recoveryCode: 'AAAAAAAAAAAAAAAA' },
+    });
+    expect((await attacker.next('request.rejected')).payload).toMatchObject({
+      code: 'RATE_LIMITED',
+    });
+    expect(attacker.socket.readyState).toBe(WebSocket.OPEN);
+  });
+
+  it('allows configured local origins, rejects unlisted browser origins, and keeps pinged sockets alive', async () => {
+    const url = await startServer({
+      heartbeatIntervalMs: 10,
+      allowedOrigins: ['http://tileworks.local'],
+    });
+    const allowed = await connect(url, 'http://tileworks.local');
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(allowed.socket.readyState).toBe(WebSocket.OPEN);
+
+    const denied = new WebSocket(url, { origin: 'https://untrusted.example' });
+    const [error] = await once(denied, 'error');
+    expect(error).toBeInstanceOf(Error);
+    denied.terminate();
   });
 
   it('rejects malformed and unsupported messages, stale versions, and non-host starts without dropping sockets', async () => {

@@ -1,6 +1,6 @@
 # Rules matrix
 
-The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks engine behavior through Milestone 4 and room/protocol behavior through Milestone 5; recovery and turn lifecycle follow in later milestones.
+The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks engine behavior through Milestone 4, room/protocol through Milestone 5, and recovery/transport safeguards through Milestone 6.
 
 | Area           | Standard rule                                                                                       | Setup coverage                                                           |
 | -------------- | --------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------ |
@@ -22,5 +22,7 @@ The complete MVP rules contract is in `PRODUCT_SPEC.md` §2. This matrix tracks 
 | Room lifecycle | A host creates a private room; one guest joins and the host starts.                                 | Serialized in-memory manager with two-seat cap and idle expiry.          |
 | Protocol       | Versioned messages have request IDs; game commands carry expected versions.                         | Zod validates client/server unions; replays return cached responses.     |
 | Public state   | Players see boards/offers but not bag order or private recovery material.                           | Snapshot projects `bagRemaining`; omits bag, discard and connection IDs. |
+| Recovery       | High-entropy seat codes reclaim one seat and replace its active socket.                             | Hash-only storage, constant-time comparison, rate limits, and resync.    |
+| Transport      | Origins are checked; dead sockets are removed by heartbeat.                                         | Configurable origin allow-list; ping/pong heartbeat tests.               |
 
 The engine is framework-independent and deterministic when given the same state, draft action, and random source. Rejected transitions preserve the original state. Undo and turn advancement remain server responsibilities.
